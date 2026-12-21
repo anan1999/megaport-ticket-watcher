@@ -22,6 +22,8 @@ internal sealed class Watcher : Form {
     readonly Timer timer = new Timer {Interval=125};
     readonly ComboBox interval = new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList};
     readonly PollSchedule schedule;
+    readonly ReleaseFilter releases = new ReleaseFilter();
+    const string NormalTitle="大港開唱 2027  |  拓元一般預售票";
     static readonly string IntervalFile = Path.Combine(Home,"interval.txt");
     static readonly string PauseFile = Path.Combine(Home,"paused.flag");
     readonly TextBox user = new TextBox(), secret = new TextBox();
@@ -42,7 +44,7 @@ internal sealed class Watcher : Form {
     Watcher() {
         Directory.CreateDirectory(Home);
         using(StreamReader reader=new StreamReader(typeof(Watcher).Assembly.GetManifestResourceStream("Check.js"))) js=reader.ReadToEnd();
-        Text="大港開唱 2027  |  拓元一般預售票";
+        Text=NormalTitle;
         Font=new Font("Microsoft JhengHei UI",10F);
         BackColor=Color.FromArgb(245,248,248); ForeColor=Color.FromArgb(23,47,53);
         ClientSize=new Size(900,710); MinimumSize=new Size(910,540); StartPosition=FormStartPosition.CenterScreen;
@@ -80,6 +82,7 @@ internal sealed class Watcher : Form {
         view.SetBounds(0,214,900,496); view.Anchor=AnchorStyles.Left|AnchorStyles.Top|AnchorStyles.Right|AnchorStyles.Bottom;
         Controls.Add(view);
         pause.Click+=(s,e)=>{
+            if(stopped){RestartMonitoring();return;}
             if(!paused){ PauseChecks(false); return; }
             try { File.Delete(PauseFile); }
             catch {ShowStatus("無法移除本機暫停標記，仍維持暫停。",false);return;}
@@ -93,6 +96,23 @@ internal sealed class Watcher : Form {
     }
     void Open(string url){try{Process.Start(new ProcessStartInfo(url){UseShellExecute=true});}catch{MessageBox.Show(url);}}
     void ShowStatus(string text,bool ok) {status.ForeColor=ok?teal:warn;status.Text=text;}
+    void UpdateRestartButton(){
+        if(!stopped || lastReport=="") return;
+        pause.Text="重新監控";
+        pause.BackColor=teal;pause.ForeColor=Color.White;
+        pause.Enabled=!sending && !checkingMail && Now<new DateTime(2027,3,22);
+    }
+    void RestartMonitoring(){
+        if(!stopped || sending || checkingMail || paused || lastReport=="" || Now>=new DateTime(2027,3,22)) return;
+        stopped=false;notified=false;lastReport="";detectedAt="";checks=0;
+        Text=NormalTitle;pause.Text="暫停查票";pause.BackColor=Color.White;pause.ForeColor=ForeColor;
+        enable.Text=pass==""?"驗證並啟用寄信":"停用並清除設定";
+        Fields(pass=="");enable.Enabled=true;
+        mail.ForeColor=pass==""?warn:teal;
+        mail.Text=pass==""?"尚未啟用寄信，請驗證 Gmail。":"Gmail 已驗證。下次釋票時會再寄一封通知。";
+        ShowStatus("已重新監控，等待下一次釋票。",true);
+        Log("monitoring restarted");timer.Start();Tick();
+    }
     void PauseChecks(bool limited){
         paused=true;pause.Text="繼續查票";clock.Text="已暫停";
         if(limited) interval.SelectedIndex=Array.IndexOf(PollSchedule.Choices,60);
@@ -104,11 +124,6 @@ internal sealed class Watcher : Form {
     void Fields(bool on) {user.Enabled=secret.Enabled=save.Enabled=on;}
     async Task Configure(bool restoring=false) {
         if(checkingMail || sending) return;
-        if(notified){
-            try{File.Delete(Key);save.Checked=false;enable.Enabled=false;mail.Text="已清除儲存的寄信設定。通知已寄出。";}
-            catch{mail.Text="無法清除儲存的設定。";}
-            return;
-        }
         if(pass!=""){
             pass=""; Fields(true); enable.Text="驗證並啟用寄信"; mail.ForeColor=warn;
             mail.Text="已停用寄信，請重新填入應用程式密碼。";
@@ -119,7 +134,7 @@ internal sealed class Watcher : Form {
         if(!Regex.IsMatch(a,@"^[a-zA-Z0-9._+-]+@gmail\.com\z",RegexOptions.IgnoreCase) || !Regex.IsMatch(p,@"^[a-zA-Z0-9]{16}\z")){
             mail.Text="請確認 Gmail 地址和 16 位應用程式密碼，請勿使用 Google 帳號密碼。";return;
         }
-        checkingMail=true; enable.Enabled=false; Fields(false); mail.Text="正在驗證 Gmail 登入…";
+        checkingMail=true; UpdateRestartButton();enable.Enabled=false; Fields(false); mail.Text="正在驗證 Gmail 登入…";
         try {
             await Task.Run(()=>Gmail.Connect(a,p,"",""));
             account=a; pass=p; secret.Clear(); enable.Text="停用並清除設定";
@@ -132,7 +147,7 @@ internal sealed class Watcher : Form {
             } catch {mail.Text="Gmail 已驗證，無法更新本機加密設定。";}
             Log("mail ready");
         }catch(Exception ex){ Fields(true);mail.ForeColor=warn; mail.Text="驗證失敗，"+ex.GetBaseException().Message;Log("mail verification failed"); }
-        finally { checkingMail=false;enable.Enabled=true; }
+        finally { checkingMail=false;enable.Enabled=true;UpdateRestartButton(); }
         if(pass!="" && stopped && !notified) await Alert();
     }
     async Task Init(){
@@ -195,36 +210,38 @@ internal sealed class Watcher : Form {
     async void Finish(string report) {
         busy=false;
         if(stopped) return;
-        string found=Tickets.Available(report);
         if(PollSchedule.IsLimited(0,report)){PauseChecks(true);return;}
         if(paused) return;
-        if(found=="" && report!="0,0,0,0"){
+        string fresh=releases.Next(report);
+        string found=Tickets.Available(fresh);
+        if(found=="" && Tickets.Available(report)=="" && report!="0,0,0,0"){
             int wait=schedule.BackOff(Now);
             Log("check "+checks+" unknown backoff "+wait+"s");
             ShowStatus(Now.ToString("HH:mm:ss")+"    票況不明，請查看是否有驗證提示，"+wait+" 秒後再試。",false);
             return;
         }
         schedule.Success();
-        Log("check "+checks+" "+(found!=""?"available "+report:report=="0,0,0,0"?"sold out":"unknown"));
+        Log("check "+checks+" "+(found!=""?"available "+fresh:report=="0,0,0,0"?"sold out":"already seen"));
         if(found!=""){
-            stopped=true;timer.Stop();pause.Enabled=false;lastReport=report;detectedAt=Stamp;
+            stopped=true;timer.Stop();lastReport=fresh;detectedAt=Stamp;UpdateRestartButton();
             ShowStatus("有票！ "+found,true);clock.Text="已停止查票  ·  "+Now.ToString("HH:mm:ss");
             Text="有票了！大港開唱 2027";WindowState=FormWindowState.Normal;System.Media.SystemSounds.Exclamation.Play();
             if(pass!="") await Alert();
-            else if(!checkingMail){mail.Text="偵測到有票，尚未寄出。請先驗證 Gmail 以寄送這次結果。";mail.ForeColor=warn;}
+            else if(!checkingMail){mail.Text="尚未寄出。驗證 Gmail 可寄送這次結果，或按「重新監控」等下一輪。";mail.ForeColor=warn;}
         }else if(report=="0,0,0,0")ShowStatus(Now.ToString("HH:mm:ss")+"    四種一般預售票皆已售完",true);
+        else ShowStatus(Now.ToString("HH:mm:ss")+"    仍顯示上輪票種，繼續等候新釋票。",true);
     }
     async Task Alert(){
         if(sending || notified || pass=="" || Tickets.Available(lastReport)=="") return;
-        sending=true;enable.Enabled=false;mail.Text="有票，正在寄送 Gmail…";
+        sending=true;UpdateRestartButton();enable.Enabled=false;mail.Text="有票，正在寄送 Gmail…";
         try {
             await Task.Run(()=>Gmail.Connect(account,pass,lastReport,detectedAt));
-            notified=true;pass="";enable.Text="清除已儲存設定";enable.Enabled=File.Exists(Key);
-            mail.Text="Gmail 已接受通知信，已停止查票。";mail.ForeColor=teal;Log("mail accepted");
+            notified=true;enable.Enabled=true;
+            mail.Text="Gmail 已接受通知信。還沒買到嗎？按右上方「重新監控」等下一次釋票。";mail.ForeColor=teal;Log("mail accepted");
         }catch(Exception ex){
             mail.Text="寄送未確認，請先查寄件備份。可重新驗證後補寄。"+ex.GetBaseException().Message;
             mail.ForeColor=warn;Log("mail unconfirmed");pass="";Fields(true);enable.Text="驗證並補寄";enable.Enabled=true;
-        }finally{sending=false;}
+        }finally{sending=false;UpdateRestartButton();}
     }
     [STAThread] static void Main(){
         bool first;

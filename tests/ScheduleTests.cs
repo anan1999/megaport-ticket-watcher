@@ -31,5 +31,21 @@ class ScheduleTests {
         Check(poll.Due==poll.Started.AddSeconds(10));
         Check(poll.BackOff(poll.Due)==60);
         Console.WriteLine("17 schedule checks OK");
+        var filter=new ReleaseFilter();
+        Check(filter.Next("1,0,0,0")=="1,0,0,0");
+        Check(filter.Next("1,0,0,0")=="0,0,0,0");
+        Check(filter.Next("unknown")=="unknown");
+        Check(filter.Next("?,0,0,0")=="?,0,0,0");
+        Check(filter.Next("1,0,0,0")=="0,0,0,0");
+        Check(filter.Next("1,+,0,0")=="0,+,0,0");
+        Check(filter.Next("2,+,0,0")=="2,0,0,0");
+        Check(filter.Next("1,+,0,0")=="0,0,0,0");
+        Check(filter.Next("0,0,0,0")=="0,0,0,0");
+        Check(filter.Next("1,0,0,0")=="1,0,0,0");
+        Check(filter.Next("0,x,0,0")=="unknown");
+        Check(filter.Next("1,0,0,0")=="0,0,0,0");
+        Check(filter.Next("0,0,1,2")=="0,0,1,2");
+        Check(filter.Next("1,0,1,2")=="1,0,0,0");
+        Console.WriteLine("14 repeat notification checks OK");
     }
 }
