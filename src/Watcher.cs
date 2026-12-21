@@ -1,0 +1,237 @@
+using System;
+using System.IO;
+using System.Drawing;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+internal sealed class Watcher : Form {
+    static readonly string Home = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"Megaport24353");
+    static readonly string Key = Path.Combine(Home,"gmail.dpapi");
+    static DateTime Now {get{return DateTime.UtcNow.AddHours(8);}}
+    static string Stamp {get{return Now.ToString("yyyy/MM/dd HH:mm:ss");}}
+    static void Log(string value) {
+        try { File.AppendAllText(Path.Combine(Home,"watch.log"),Stamp+"  "+value+Environment.NewLine,Encoding.UTF8); } catch(IOException) {}
+    }
+    readonly WebView2 view = new WebView2();
+    readonly Timer timer = new Timer {Interval=125};
+    readonly ComboBox interval = new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList};
+    readonly PollSchedule schedule;
+    static readonly string IntervalFile = Path.Combine(Home,"interval.txt");
+    static readonly string PauseFile = Path.Combine(Home,"paused.flag");
+    readonly TextBox user = new TextBox(), secret = new TextBox();
+    readonly Label status = new Label(), mail = new Label(), clock = new Label();
+    readonly Button enable = new Button(), pause = new Button();
+    readonly CheckBox save = new CheckBox();
+    readonly string js;
+    bool ready, busy, stopped, checkingMail, sending, notified, paused;
+    string account="", pass="", lastReport="", detectedAt="";
+    ulong navigation;
+    int checks;
+    Color teal = Color.FromArgb(0,102,92), warn=Color.FromArgb(159,64,16);
+    void Put(Control c, string text, int x,int y,int w,int h) {
+        c.Text=text; c.SetBounds(x,y,w,h); Controls.Add(c);
+        if(c is Label) ((Label)c).TextAlign=ContentAlignment.MiddleLeft;
+        if(c is Button) { c.Cursor=Cursors.Hand; c.BackColor=Color.White; ((Button)c).FlatStyle=FlatStyle.Flat; }
+    }
+    Watcher() {
+        Directory.CreateDirectory(Home);
+        using(StreamReader reader=new StreamReader(typeof(Watcher).Assembly.GetManifestResourceStream("Check.js"))) js=reader.ReadToEnd();
+        Text="大港開唱 2027  |  拓元一般預售票";
+        Font=new Font("Microsoft JhengHei UI",10F);
+        BackColor=Color.FromArgb(245,248,248); ForeColor=Color.FromArgb(23,47,53);
+        ClientSize=new Size(900,710); MinimumSize=new Size(910,540); StartPosition=FormStartPosition.CenterScreen;
+        var title=new Label {Font=new Font(Font.FontFamily,16,FontStyle.Bold)};
+        Put(title,"大港開唱 2027   /   一般預售票",20,12,363,39);
+        int saved=60;
+        try{if(File.Exists(IntervalFile)) Int32.TryParse(File.ReadAllText(IntervalFile),out saved);}catch(IOException){}
+        schedule=new PollSchedule(saved);
+        Put(new Label(),"間隔",390,16,48,30);
+        Put(interval,"",437,18,84,29);
+        foreach(int seconds in PollSchedule.Choices) interval.Items.Add(seconds+" 秒");
+        interval.SelectedIndex=Array.IndexOf(PollSchedule.Choices,schedule.Seconds);
+        interval.SelectedIndexChanged+=(s,e)=>{
+            schedule.Change(PollSchedule.Choices[interval.SelectedIndex]);
+            try{File.WriteAllText(IntervalFile,schedule.Seconds.ToString());}
+            catch(Exception){MessageBox.Show("這次查票間隔已更新，但無法保存到下次啟動。");}
+            Log("interval "+schedule.Seconds+"s");
+        };
+        Put(clock,"正在啟動…",536,17,222,30);
+        Put(pause,"暫停查票",763,14,116,34); pause.Enabled=false;
+        status.Font=new Font(Font.FontFamily,11,FontStyle.Bold);
+        Put(status,"正在啟動拓元票區…",20,56,856,35);
+        Put(new Label(),"Gmail 寄給自己",20,103,127,28);
+        Put(user,"",149,104,249,28);
+        Put(new Label(),"應用程式密碼",414,103,112,28);
+        secret.UseSystemPasswordChar=true; secret.MaxLength=32;
+        Put(secret,"",526,104,191,28);
+        Put(enable,"驗證並啟用寄信",730,100,149,35); enable.BackColor=teal; enable.ForeColor=Color.White;
+        Put(save,"在此 Windows 帳戶加密儲存",20,140,261,29);
+        var link=new LinkLabel(); Put(link,"建立 Google 應用程式密碼",294,141,244,27); link.LinkColor=teal;
+        link.LinkClicked+=(s,e)=>Open("https://myaccount.google.com/apppasswords");
+        var open=new LinkLabel(); Put(open,"開啟拓元購票頁 ↗",730,141,161,27); open.LinkColor=teal;
+        open.LinkClicked+=(s,e)=>Open(Tickets.Url);
+        Put(mail,"尚未啟用寄信。請填入 16 位應用程式密碼，驗證不會寄出測試信。",20,172,860,33); mail.ForeColor=warn;
+        view.SetBounds(0,214,900,496); view.Anchor=AnchorStyles.Left|AnchorStyles.Top|AnchorStyles.Right|AnchorStyles.Bottom;
+        Controls.Add(view);
+        pause.Click+=(s,e)=>{
+            if(!paused){ PauseChecks(false); return; }
+            try { File.Delete(PauseFile); }
+            catch {ShowStatus("無法移除本機暫停標記，仍維持暫停。",false);return;}
+            paused=false; pause.Text="暫停查票"; ShowStatus("準備查詢票況…",true);Log("resumed");Tick();
+        };
+        enable.Click+=async(s,e)=>await Configure();
+        secret.KeyDown+=async(s,e)=>{if(e.KeyCode==Keys.Enter && enable.Enabled){e.SuppressKeyPress=true;await Configure();}};
+        timer.Tick+=(s,e)=>Tick();
+        Shown+=async(s,e)=>await Init();
+        FormClosing+=(s,e)=>{if(sending && e.CloseReason==CloseReason.UserClosing){e.Cancel=true;return;}timer.Stop(); Log("closed");};
+    }
+    void Open(string url){try{Process.Start(new ProcessStartInfo(url){UseShellExecute=true});}catch{MessageBox.Show(url);}}
+    void ShowStatus(string text,bool ok) {status.ForeColor=ok?teal:warn;status.Text=text;}
+    void PauseChecks(bool limited){
+        paused=true;pause.Text="繼續查票";clock.Text="已暫停";
+        if(limited) interval.SelectedIndex=Array.IndexOf(PollSchedule.Choices,60);
+        string message=limited?"拓元已暫停存取。請等網站恢復正常後再按「繼續查票」。":"查票已暫停。";
+        try {File.WriteAllText(PauseFile,limited?"limited":"manual");}
+        catch {message+=" 無法儲存暫停狀態。";}
+        ShowStatus(message,false);Log(limited?"paused limited":"paused manual");
+    }
+    void Fields(bool on) {user.Enabled=secret.Enabled=save.Enabled=on;}
+    async Task Configure(bool restoring=false) {
+        if(checkingMail || sending) return;
+        if(notified){
+            try{File.Delete(Key);save.Checked=false;enable.Enabled=false;mail.Text="已清除儲存的寄信設定。通知已寄出。";}
+            catch{mail.Text="無法清除儲存的設定。";}
+            return;
+        }
+        if(pass!=""){
+            pass=""; Fields(true); enable.Text="驗證並啟用寄信"; mail.ForeColor=warn;
+            mail.Text="已停用寄信，請重新填入應用程式密碼。";
+            try {File.Delete(Key);}catch{mail.Text="已停用本次寄信，但無法移除已儲存的設定。";}
+            return;
+        }
+        string a=user.Text.Trim(), p=Regex.Replace(secret.Text,@"\s","");
+        if(!Regex.IsMatch(a,@"^[a-zA-Z0-9._+-]+@gmail\.com\z",RegexOptions.IgnoreCase) || !Regex.IsMatch(p,@"^[a-zA-Z0-9]{16}\z")){
+            mail.Text="請確認 Gmail 地址和 16 位應用程式密碼，請勿使用 Google 帳號密碼。";return;
+        }
+        checkingMail=true; enable.Enabled=false; Fields(false); mail.Text="正在驗證 Gmail 登入…";
+        try {
+            await Task.Run(()=>Gmail.Connect(a,p,"",""));
+            account=a; pass=p; secret.Clear(); enable.Text="停用並清除設定";
+            mail.ForeColor=teal; mail.Text="Gmail 已驗證。僅在有票時寄一封，寄出即停止查票。";
+            try {
+                if(!restoring){
+                    if(save.Checked) File.WriteAllBytes(Key,ProtectedData.Protect(Encoding.UTF8.GetBytes(a+"\n"+p),null,DataProtectionScope.CurrentUser));
+                    else File.Delete(Key);
+                }
+            } catch {mail.Text="Gmail 已驗證，無法更新本機加密設定。";}
+            Log("mail ready");
+        }catch(Exception ex){ Fields(true);mail.ForeColor=warn; mail.Text="驗證失敗，"+ex.GetBaseException().Message;Log("mail verification failed"); }
+        finally { checkingMail=false;enable.Enabled=true; }
+        if(pass!="" && stopped && !notified) await Alert();
+    }
+    async Task Init(){
+        if(File.Exists(PauseFile)){
+            bool limited=true;
+            try {limited=File.ReadAllText(PauseFile).Trim()!="manual";}catch(IOException){}
+            PauseChecks(limited);
+        }
+        Log("started interval "+schedule.Seconds+"s");
+        try {
+            var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(Home,"Browser"));
+            await view.EnsureCoreWebView2Async(env);
+            var core=view.CoreWebView2;
+            core.Settings.IsPasswordAutosaveEnabled=false; core.Settings.IsGeneralAutofillEnabled=false;
+            core.NewWindowRequested+=(s,e)=>e.Handled=true;
+            core.PermissionRequested+=(s,e)=>e.State=CoreWebView2PermissionState.Deny;
+            core.NavigationStarting+=(s,e)=>{
+                if(!e.Uri.Equals(Tickets.Url,StringComparison.Ordinal)){
+                    e.Cancel=true;
+                    if(busy && e.IsRedirected) Finish("limited");
+                    return;
+                }
+                if(paused || stopped){e.Cancel=true;return;}
+                navigation=e.NavigationId;
+            };
+            core.NavigationCompleted+=async(s,e)=>{
+                if(!busy || e.NavigationId!=navigation) return;
+                if(!e.IsSuccess && e.WebErrorStatus==CoreWebView2WebErrorStatus.OperationCanceled) return;
+                if(PollSchedule.IsLimited(e.HttpStatusCode,"")){Finish("limited");return;}
+                try{
+                    for(int i=0;i<6;i++){
+                        await Task.Delay(i==0?1100:1800);
+                        if(!busy || e.NavigationId!=navigation || IsDisposed) return;
+                        string report=(await core.ExecuteScriptAsync(js)).Trim('"');
+                        if(!busy || e.NavigationId!=navigation) return;
+                        if(report!="unknown" && report!="null" && report!="?,?,?,?"){Finish(report);return;}
+                    }
+                }catch{}
+                if(busy && e.NavigationId==navigation) Finish("unknown");
+            };
+            ready=true; pause.Enabled=true; timer.Start();Tick();
+        }catch(Exception ex){ShowStatus("無法啟動 WebView2，請重開程式。"+ex.Message,false);Log("webview error "+ex.HResult);return;}
+        if(File.Exists(Key)) try {
+            string[] parts=Encoding.UTF8.GetString(ProtectedData.Unprotect(File.ReadAllBytes(Key),null,DataProtectionScope.CurrentUser)).Split('\n');
+            user.Text=parts[0];secret.Text=parts[1];save.Checked=true;await Configure(true);
+        }catch{mail.Text="無法讀取加密設定，請重新輸入。";}
+    }
+    void Tick(){
+        if(!ready || stopped) return;
+        if(Now>=new DateTime(2027,3,22)){timer.Stop();stopped=true;pause.Enabled=false;clock.Text="活動已結束";return;}
+        if(busy && (Now-schedule.Started).TotalSeconds>=40){busy=false;view.CoreWebView2.Stop();Finish("unknown");}
+        if(paused){clock.Text="已暫停";return;}
+        if(!busy && Now>=schedule.Due) {
+            busy=true; schedule.Begin(Now);checks++;
+            Log("request "+checks);
+            try{view.CoreWebView2.Navigate(Tickets.Url);}catch{Finish("unknown");}
+        }
+        clock.Text=busy?"第 "+checks+" 次查詢中…":"已查 "+checks+" 次   ·   "+Math.Max(0,(int)Math.Ceiling((schedule.Due-Now).TotalSeconds))+" 秒後更新";
+    }
+    async void Finish(string report) {
+        busy=false;
+        if(stopped) return;
+        string found=Tickets.Available(report);
+        if(PollSchedule.IsLimited(0,report)){PauseChecks(true);return;}
+        if(paused) return;
+        if(found=="" && report!="0,0,0,0"){
+            int wait=schedule.BackOff(Now);
+            Log("check "+checks+" unknown backoff "+wait+"s");
+            ShowStatus(Now.ToString("HH:mm:ss")+"    票況不明，請查看是否有驗證提示，"+wait+" 秒後再試。",false);
+            return;
+        }
+        schedule.Success();
+        Log("check "+checks+" "+(found!=""?"available "+report:report=="0,0,0,0"?"sold out":"unknown"));
+        if(found!=""){
+            stopped=true;timer.Stop();pause.Enabled=false;lastReport=report;detectedAt=Stamp;
+            ShowStatus("有票！ "+found,true);clock.Text="已停止查票  ·  "+Now.ToString("HH:mm:ss");
+            Text="有票了！大港開唱 2027";WindowState=FormWindowState.Normal;System.Media.SystemSounds.Exclamation.Play();
+            if(pass!="") await Alert();
+            else if(!checkingMail){mail.Text="偵測到有票，尚未寄出。請先驗證 Gmail 以寄送這次結果。";mail.ForeColor=warn;}
+        }else if(report=="0,0,0,0")ShowStatus(Now.ToString("HH:mm:ss")+"    四種一般預售票皆已售完",true);
+    }
+    async Task Alert(){
+        if(sending || notified || pass=="" || Tickets.Available(lastReport)=="") return;
+        sending=true;enable.Enabled=false;mail.Text="有票，正在寄送 Gmail…";
+        try {
+            await Task.Run(()=>Gmail.Connect(account,pass,lastReport,detectedAt));
+            notified=true;pass="";enable.Text="清除已儲存設定";enable.Enabled=File.Exists(Key);
+            mail.Text="Gmail 已接受通知信，已停止查票。";mail.ForeColor=teal;Log("mail accepted");
+        }catch(Exception ex){
+            mail.Text="寄送未確認，請先查寄件備份。可重新驗證後補寄。"+ex.GetBaseException().Message;
+            mail.ForeColor=warn;Log("mail unconfirmed");pass="";Fields(true);enable.Text="驗證並補寄";enable.Enabled=true;
+        }finally{sending=false;}
+    }
+    [STAThread] static void Main(){
+        bool first;
+        using(var guard=new System.Threading.Mutex(true,@"Local\MegaportTickets24353",out first)) {
+            if(!first){MessageBox.Show("查票工具已開啟，請查看工作列。");return;}
+            Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new Watcher());
+        }
+    }
+}

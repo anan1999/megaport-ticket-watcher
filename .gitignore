@@ -1,0 +1,12 @@
+/build/
+*.dpapi
+*.log
+*.pdb
+*.user
+*.exe
+*.dll
+*.zip
+Browser/
+.vs/
+interval.txt
+paused.flag
