@@ -2,6 +2,9 @@
   const page = document.title + ' ' + (document.body?.innerText || '').slice(0, 2500);
   if (/paused access|high activity on your network|too many requests|access denied|網路活動量過高|暫停存取|請求過於頻繁/i.test(page))
     return 'limited';
+  if (/verify (you are|you're) (a )?human|please complete the security check|請完成人機驗證|驗證您是人類|您正在排隊|you are now in the queue/i.test(page))
+    return 'challenge';
+  if (!document.body?.innerText.trim()) return 'blank';
   if (location.origin + location.pathname !== 'https://tixcraft.com/ticket/area/27_megaport/24353'
       || !document.title.includes('2027大港開唱')
       || !document.querySelector('#gameId option:checked')?.textContent.includes('一般預售票專區'))

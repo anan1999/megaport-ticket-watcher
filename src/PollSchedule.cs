@@ -50,6 +50,16 @@ internal sealed class PollSchedule {
 
     internal void Success() { failures = 0; Due = Started.AddSeconds(Seconds); }
 
+    internal bool TimedOut(DateTime now) {
+        return Started!=DateTime.MinValue && (now-Started).TotalSeconds>=40;
+    }
+
+    internal void RepairSoon(DateTime now) {
+        // Never start two requests closer together than the configured interval.
+        DateTime earliest=Started.AddSeconds(Seconds);
+        Due=earliest>now?earliest:now;
+    }
+
     internal static bool IsLimited(int status, string report) {
         return status == 429 || status == 403 || report == "limited";
     }
